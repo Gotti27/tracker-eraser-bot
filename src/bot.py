@@ -1,9 +1,9 @@
+import logging
 import os
 import re
 from io import BytesIO
 from urllib.parse import urlparse
 
-import instaloader
 import requests
 import telebot
 from dotenv import load_dotenv
@@ -11,9 +11,15 @@ from telebot.types import Message, ReplyParameters
 
 load_dotenv()
 TOKEN = os.getenv('BOT_TOKEN')
-trackers = set(os.getenv('TRACKERS').split(','))
+trackers = {tracker for tracker in os.getenv('TRACKERS', '').split(',') if tracker}
+logger = logging.getLogger(__name__)
 
 bot = telebot.TeleBot(TOKEN)
+
+REEL_URL_PATTERN = re.compile(
+    r'^(?:https?://)?(?:www\.)?instagram\.com/(?:reel|reels)/([A-Za-z0-9_-]+)'
+)
+SAVERAPI_URL = 'https://saverapi.net/api/all-in-one-downloader-api'
 
 
 @bot.message_handler(commands=['start'])
@@ -21,26 +27,39 @@ def send_welcome(message):
     bot.reply_to(message, "Hi, time to get rid of some tracking params")
 
 
+def extract_reel_shortcode(url):
+    match = REEL_URL_PATTERN.match(url)
+    return match.group(1) if match else None
+
+
 def is_valid_instagram_reel_url(url):
-    # Matches standard, mobile, and 'p' or 'reel' paths
-    pattern = r"^(https?://)?(www\.)?instagram\.com/(reel)/[a-zA-Z0-9_-]+/"
-    return bool(re.match(pattern, url))
+    return extract_reel_shortcode(url) is not None
 
 
 def get_reel_blob(url):
-    L = instaloader.Instaloader()
-
-    shortcode = url.split("/")[-2]
-    post = instaloader.Post.from_shortcode(L.context, shortcode)
-
-    if not post.is_video:
+    if extract_reel_shortcode(url) is None:
         return None
 
-    response = requests.get(post.video_url, stream=True)
-    response.raise_for_status()
+    api_key = os.getenv('SAVERAPI_KEY')
+    if not api_key:
+        raise RuntimeError('SAVERAPI_KEY must be set')
 
-    video_blob = BytesIO(response.content)
-    return video_blob
+    response = requests.get(
+        SAVERAPI_URL,
+        params={'url': url},
+        headers={'x-api-key': api_key},
+        timeout=(10, 60),
+    )
+    response.raise_for_status()
+    data = response.json()
+    download_url = data.get('download_url')
+    if data.get('error') or not download_url:
+        raise RuntimeError(f"SaverAPI error: {data.get('message') or data}")
+
+    video = requests.get(download_url, timeout=(10, 60))
+    video.raise_for_status()
+
+    return BytesIO(video.content)
 
 
 def clean_url(url):
@@ -63,10 +82,10 @@ def clean_url(url):
     return parsed_url.geturl()
 
 
-@bot.message_handler(func=lambda msg: True)
-def handle_message(message: Message):
+def handle_message(message):
     reply = "Cleaned urls:\n"
     detected = False
+    download_failed = False
     video = None
     if not message.entities:
         return
@@ -79,8 +98,13 @@ def handle_message(message: Message):
         cleaned = clean_url(url)
 
         if is_valid_instagram_reel_url(cleaned):
-            blob = get_reel_blob(cleaned)
-            video = telebot.types.InputFile(blob)
+            try:
+                blob = get_reel_blob(cleaned)
+                if blob is not None:
+                    video = telebot.types.InputFile(blob)
+            except Exception:
+                logger.exception("Failed to download reel: %s", cleaned)
+                download_failed = True
 
         if cleaned != url:
             detected = True
@@ -89,10 +113,23 @@ def handle_message(message: Message):
     if video is not None:
         bot.send_video(message.chat.id, video=video, reply_parameters=ReplyParameters(message.message_id),
                        caption=reply if detected else None)
+        logger.info("Sent reel video to chat %s", message.chat.id)
     elif detected:
         bot.reply_to(message, reply)
+    elif download_failed:
+        bot.reply_to(message, "An error occurred, try again")
+
+
+@bot.message_handler(func=lambda msg: True)
+def handle_message_entrypoint(message: Message):
+    try:
+        handle_message(message)
+    except Exception:
+        logger.exception("Failed to handle message")
+        bot.reply_to(message, "An error occurred, try again")
 
 
 if __name__ == '__main__':
+    logging.basicConfig(level=logging.INFO)
     print("Bot started")
     bot.infinity_polling()
